@@ -1,1 +1,4 @@
 release-assets/** -text
+/reading-statistics.crosspoint-plugin/** -text
+/variants/full/reading-statistics.crosspoint-plugin/** -text
+/test-assets/*.zip -text
