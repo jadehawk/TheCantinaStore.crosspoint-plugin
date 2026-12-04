@@ -4,6 +4,33 @@ The Cantina Store is an independent development fork of [CrossPoint Plugin Hub](
 
 The store's experimental advisory device/memory filtering is documented in [Device and PSRAM compatibility](docs/DEVICE_MEMORY_COMPATIBILITY.md). Hardware advice filters discovery only; it does not block manual installation or updates. This feature is under development and has not yet been released.
 
+## Experimental hardware-aware packages
+
+The Cantina Store supports the optional hardware-aware package variant contract
+([Plugin Hub publishing guide](https://github.com/crosspoint-reader/crosspoint-plugin-hub/blob/main/docs/PLUGIN_PACKAGE_VARIANTS.md)).
+The normal Community catalog remains release-based. The separate **Reading
+Statistics Test** catalog provides an unpublished 0.1.17 test snapshot:
+universal (102 KiB native allocation) and full (132 KiB, minimum 2 MiB PSRAM).
+Both retain the original plugin identity and installation paths. Install or
+Reinstall from the test catalog, without removing the existing plugin or its
+data. The WebUI rechecks compatibility and hardware at install time; native
+selection requires variant-aware firmware. Older installers use the universal
+base/files.
+
+The bare numeric tag `0.1.17` of this store is reserved for this exact test
+fixture, not a Cantina Store release. The two package archives and runtime
+payloads are retained on that tag. No GitHub Release is attached, so standard
+release discovery cannot pick up the fixture. The test catalog is publicly
+reachable but separate from production discovery. Do not move or publish the
+fixture tag as a stable release. Use a new immutable fixture tag for changed
+test packages. The scheduled catalog generator preserves the separate test
+list when its catalog file is present.
+
+Test the X4 and Picco first, including native and browser installations.
+Check the installed app.bin size (97,052 or 122,648 bytes) and verify that
+settings, history and pairing survive. The full build requires Dessen support
+and sufficient memory; Dessen is still under development.
+
 ## Upstream Plugin Hub reference
 
 Plugin Hub is a CrossPoint SD-card plugin for discovering, installing, updating, reinstalling, and removing CrossPoint plugins.

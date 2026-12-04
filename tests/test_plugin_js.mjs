@@ -586,3 +586,64 @@ test('browser hub preserves alternate plugin root for updates and removal', asyn
     '/plugins/altplugin',
   ]);
 });
+
+test('Cantina test catalog installs the eligible package on the selected device', async () => {
+  const catalog = JSON.parse(await readFile(new URL('../reading-statistics-test-catalog.json', import.meta.url), 'utf8'));
+  const plugin = catalog.plugins[0];
+  const TEST_CATALOG = 'https://raw.githubusercontent.com/jadehawk/TheCantinaStore.crosspoint-plugin/main/reading-statistics-test-catalog.json';
+  const capable = {firmwareFamily:'crosspoint',pluginApi:1,deviceModel:'picco',psramBytes:8*1024*1024};
+  const cases = [
+    [{...capable,deviceModel:'x4',psramBytes:0}, plugin.variants, plugin.base],
+    [capable, plugin.variants, plugin.variants[0].base],
+    [{...capable,psramBytes:undefined}, plugin.variants, plugin.base],
+    [capable, [{...plugin.variants[0],min_psram_mb:'2'}], plugin.base],
+    [capable, [{...plugin.variants[0],base:'https://example.test/unsafe/'}], plugin.base],
+    [capable, [{...plugin.variants[0],files:['manifest.json']}], plugin.base],
+    [{...capable,firmwareFamily:'other'}, plugin.variants, null],
+    [null, plugin.variants, null],
+  ];
+  for (const [info,variants,expected] of cases) {
+    const document = fakeDocument();
+    const downloads = [];
+    const active = {...catalog, plugins:[{...plugin,variants}]};
+    const api = {
+      dir:'/.crosspoint/plugins/thecantinastore',
+      async writeFile(){return {ok:true};},
+      async relay(method,url){
+        if(url===LIST_INDEX)return {status:200,body:JSON.stringify({lists:[
+          {title:'Community Plugins',url:COMMUNITY_CATALOG},
+          {title:'Reading Statistics Test',url:TEST_CATALOG},
+        ]})};
+        if(url===COMMUNITY_CATALOG)return {status:200,body:JSON.stringify({plugins:[]})};
+        if(url===TEST_CATALOG)return {status:200,body:JSON.stringify(active)};
+        if(url.endsWith('/releases/latest'))return {status:200,body:'{"tag_name":"v0.1.13"}'};
+        return {status:404,body:''};
+      },
+      async fetchToSd(url,dest){downloads.push({url,dest});return {status:200};},
+    };
+    async function fetch(url){
+      if(url==='/api/status')return info ? response({json:info}) : response({status:404});
+      if(url==='/mkdir')return response({});
+      if(url.startsWith('/api/files?path=')){
+        const path=new URL(url,'http://device').searchParams.get('path');
+        return response({json:path==='/plugins'?[{name:'reading-statistics',isDirectory:true}]:[]});
+      }
+      if(url.startsWith('/download?path=')){
+        const path=new URL(url,'http://device').searchParams.get('path');
+        if(path==='/plugins/reading-statistics/manifest.json')return response({text:'{"version":"0.1.17"}'});
+        if(path.endsWith('/thecantinastore/manifest.json'))return response({text:'{"version":"0.1.13"}'});
+        return response({status:404});
+      }
+      throw Error('unexpected fetch '+url);
+    }
+    await (await loadPlugin({document,fetch}))({innerHTML:''},api);
+    const list=document.elements['ph-catalogs'].children.find(x=>x.children[0].innerHTML.includes('Reading Statistics Test'));
+    assert.ok(list);
+    await list.children[1].onclick();
+    const card=document.elements['ph-list'].children.find(x=>x.id==='ph-plugin-reading-statistics');
+    assert.ok(card);
+    await card.children[1].children[0].onclick();
+    assert.deepEqual(downloads,expected?plugin.files.map(f=>({url:expected+f,dest:'/plugins/reading-statistics/'+f})):[]);
+    if(!expected)assert.match(document.elements['ph-status'].textContent,/incompatible/);
+  }
+});

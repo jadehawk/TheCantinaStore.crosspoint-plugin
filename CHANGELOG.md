@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Port hardware-aware variant catalog validation and WebUI selection; preserve the universal fallback and existing config files on reinstall.
+- Add an isolated Reading Statistics 0.1.17 test catalog with tagged packages outside stable release discovery.
+
 ## 0.1.13 (2026-10-25)
 
 - Assign independent `thecantinastore` plugin ID and `/.crosspoint/plugins/thecantinastore/` install path for side-by-side testing with official Plugin Hub.

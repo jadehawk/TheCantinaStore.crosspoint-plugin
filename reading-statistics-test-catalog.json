@@ -1,0 +1,67 @@
+{
+  "name": "Reading Statistics Test",
+  "schema_version": 1,
+  "plugins": [
+    {
+      "name": "reading-statistics",
+      "title": "Reading Statistics",
+      "description": "Reading stats and sleep overlays in WebUI. On-device dashboard with Dessen.",
+      "author": "Jadehawk",
+      "version": "0.1.17",
+      "repository": "jadehawk/TheCantinaStore.crosspoint-plugin",
+      "release": "0.1.17",
+      "base": "https://raw.githubusercontent.com/jadehawk/TheCantinaStore.crosspoint-plugin/0.1.17/reading-statistics.crosspoint-plugin/",
+      "files": [
+        "manifest.json",
+        "device.json",
+        "README.md",
+        "DETAILS.md",
+        "icons/book.pbm",
+        "icons/clock.pbm",
+        "icons/sessions.pbm",
+        "icons/turns.pbm",
+        "icons/calendar.pbm",
+        "icons/bars.pbm",
+        "icons/speed.pbm",
+        "app.bin",
+        "plugin.js",
+        "style.css",
+        "web-core.js",
+        "web-overlay.js"
+      ],
+      "compatibility": {
+        "firmware_family": "crosspoint",
+        "plugin_api_min": 1
+      },
+      "variants": [
+        {
+          "id": "full",
+          "priority": 100,
+          "asset": "reading-statistics-full-0.1.17.crosspoint-plugin.zip",
+          "min_psram_mb": 2,
+          "base": "https://raw.githubusercontent.com/jadehawk/TheCantinaStore.crosspoint-plugin/0.1.17/variants/full/reading-statistics.crosspoint-plugin/",
+          "files": [
+            "manifest.json",
+            "device.json",
+            "README.md",
+            "DETAILS.md",
+            "icons/book.pbm",
+            "icons/clock.pbm",
+            "icons/sessions.pbm",
+            "icons/turns.pbm",
+            "icons/calendar.pbm",
+            "icons/bars.pbm",
+            "icons/speed.pbm",
+            "app.bin",
+            "plugin.js",
+            "style.css",
+            "web-core.js",
+            "web-overlay.js"
+          ],
+          "sha256": "81944f408db01a6d71411298fec686e37a7aeb2f759daad054ddc0fa2eeea8f9",
+          "bytes": 98693
+        }
+      ]
+    }
+  ]
+}

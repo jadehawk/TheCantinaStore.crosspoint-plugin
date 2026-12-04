@@ -7,6 +7,7 @@ import argparse
 import base64
 import datetime as dt
 import html
+import hashlib
 import io
 import json
 import os
@@ -16,6 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +58,10 @@ MAX_ARCHIVE_MEMBERS = 256
 MAX_ARCHIVE_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
 MAX_PLUGIN_FILE_BYTES = 8 * 1024 * 1024
 MAX_PLUGIN_TOTAL_BYTES = 16 * 1024 * 1024
+MAX_PLUGIN_VARIANTS = 4
+VARIANT_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+DEVICE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+CAPABILITY_RE = re.compile(r"^[a-z][a-z0-9._-]{0,63}$")
 
 
 class CatalogError(RuntimeError):
@@ -334,7 +340,10 @@ def normalize_compatibility(value: Any) -> dict[str, Any] | None:
         if isinstance(api_min, int):
             parsed_api = api_min
         elif isinstance(api_min, str) and api_min.strip().isdigit():
-            parsed_api = int(api_min.strip())
+            try:
+                parsed_api = int(api_min.strip())
+            except ValueError as exc:
+                raise CatalogError("compatibility.plugin_api_min must be a non-negative integer") from exc
         else:
             raise CatalogError("compatibility.plugin_api_min must be a non-negative integer")
         if parsed_api < 0:
@@ -637,7 +646,7 @@ def curated_catalog_plugins(
         source_entry: dict[str, Any],
         plugin_id: str,
         source_catalog: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         version_value = source_entry.get("version")
         base = source_entry.get("base")
         files_value = source_entry.get("files")
@@ -652,7 +661,12 @@ def curated_catalog_plugins(
         title = source_entry.get("title")
         description = source_entry.get("description")
         author = source_entry.get("author")
-        compatibility = normalize_compatibility(source_entry.get("compatibility"))
+        try:
+            compatibility = normalize_compatibility(source_entry.get("compatibility"))
+        except CatalogError as exc:
+            source = source_catalog or "direct whitelist"
+            print(f"skip curated plugin {plugin_id!r} from {source}: {exc}", file=sys.stderr)
+            return None
         entry: dict[str, Any] = {
             "name": plugin_id,
             "title": title if isinstance(title, str) and title else plugin_id,
@@ -674,7 +688,10 @@ def curated_catalog_plugins(
             raise CatalogError("whitelist direct plugin ids are invalid")
         if plugin_id in seen_ids:
             raise CatalogError(f"duplicate whitelisted plugin id: {plugin_id}")
-        imported.append(normalized_entry(source_entry, plugin_id))
+        entry = normalized_entry(source_entry, plugin_id)
+        if entry is None:
+            continue
+        imported.append(entry)
         seen_ids.add(plugin_id)
 
     for source in whitelist.get("catalogs", []):
@@ -706,7 +723,10 @@ def curated_catalog_plugins(
             source_entry = by_id.get(plugin_id)
             if not isinstance(source_entry, dict):
                 raise CatalogError(f"whitelisted plugin {plugin_id!r} not found in {url}")
-            imported.append(normalized_entry(source_entry, plugin_id, url))
+            entry = normalized_entry(source_entry, plugin_id, url)
+            if entry is None:
+                continue
+            imported.append(entry)
             seen_ids.add(plugin_id)
 
     imported.sort(key=lambda item: (item["title"].casefold(), item["name"]))
@@ -747,6 +767,8 @@ def inspect_release_asset(
     archive_bytes: bytes,
     repository: str,
     asset_name: str,
+    *,
+    strict_root: str | None = None,
 ) -> tuple[dict[str, Any], list[str], dict[str, bytes]]:
     try:
         archive = zipfile.ZipFile(io.BytesIO(archive_bytes))
@@ -809,6 +831,8 @@ def inspect_release_asset(
             )
 
         manifest_path, root = candidates[0]
+        if strict_root is not None and root != strict_root:
+            raise CatalogError(f"{repository} asset {asset_name!r} must use root {strict_root!r}")
         manifest_info = members[manifest_path]
         if manifest_info.file_size > MAX_PLUGIN_FILE_BYTES:
             raise CatalogError(
@@ -854,6 +878,9 @@ def inspect_release_asset(
             raise CatalogError(
                 f"{repository} asset {asset_name!r} manifest files are missing or unsafe"
             )
+
+        if strict_root is not None and set(members) != {f"{root}{path}" for path in files}:
+            raise CatalogError(f"{repository} asset {asset_name!r} contains undeclared files")
 
         payloads: dict[str, bytes] = {}
         total_plugin_bytes = 0
@@ -1004,7 +1031,11 @@ def release_asset_plugins(
             title = manifest.get("title")
             description = manifest.get("description")
             author = manifest.get("author")
-            compatibility = normalize_compatibility(manifest.get("compatibility"))
+            try:
+                compatibility = normalize_compatibility(manifest.get("compatibility"))
+            except CatalogError as exc:
+                print(f"skip release asset {asset_name!r} from {full_name}: {exc}", file=sys.stderr)
+                continue
             entry: dict[str, Any] = {
                 "name": plugin_id,
                 "title": title if isinstance(title, str) and title else plugin_id,
@@ -1072,6 +1103,183 @@ def merge_plugins(
         duplicate_reports,
         "catalog-sources",
     )
+
+
+def variant_files(manifest: dict[str, Any], files: list[str]) -> None:
+    """Opt-in packages use explicit, case-safe, identical install paths."""
+    declared = manifest.get("files")
+    if not isinstance(declared, list) or declared != files:
+        raise CatalogError("variant packages require an explicit unique files array")
+    if len({path.casefold() for path in files}) != len(files):
+        raise CatalogError("variant package contains case-insensitive duplicate paths")
+    for path in files:
+        if (_safe_archive_member_name(path) != path or path.endswith("/")
+                or any(c in path for c in ':?#%<>|*"')
+                or any(part != part.strip(" ") or part.endswith(".") or part.casefold() == "token.json"
+                       for part in path.split("/"))
+                or any(ord(c) < 32 or ord(c) == 127 for c in path)):
+            raise CatalogError(f"unsafe variant file path {path!r}")
+    # A directory must not also be a file, even on a case-insensitive SD card.
+    folded = {path.casefold() for path in files}
+    for path in folded:
+        parts = path.split("/")
+        if any("/".join(parts[:i]) in folded for i in range(1, len(parts))):
+            raise CatalogError("variant package contains a file/directory collision")
+
+
+def variant_tokens(value: Any, pattern: re.Pattern[str], field: str) -> list[str]:
+    if (not isinstance(value, list) or not 1 <= len(value) <= 20
+            or any(not isinstance(v, str) or pattern.fullmatch(v) is None for v in value)
+            or len(set(value)) != len(value)):
+        raise CatalogError(f"invalid variant {field}")
+    return value
+
+
+def parse_variant_specs(manifest: dict[str, Any], plugin_id: str, version: str) -> list[dict[str, Any]]:
+    raw = manifest.get("variants")
+    if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_PLUGIN_VARIANTS:
+        raise CatalogError(f"variants must contain 1..{MAX_PLUGIN_VARIANTS} alternatives")
+    result: list[dict[str, Any]] = []
+    ids: set[str] = set()
+    priorities: set[int] = set()
+    for spec in raw:
+        if not isinstance(spec, dict) or set(spec) - {"id", "asset", "priority", "min_psram_mb", "devices", "requires"}:
+            raise CatalogError("unknown or invalid variant fields")
+        variant_id = spec.get("id")
+        priority = spec.get("priority")
+        if (not isinstance(variant_id, str) or VARIANT_ID_RE.fullmatch(variant_id) is None
+                or variant_id == "universal" or variant_id in ids):
+            raise CatalogError("variant IDs must be unique safe identifiers (universal is reserved)")
+        if type(priority) is not int or not 1 <= priority <= 100 or priority in priorities:
+            raise CatalogError("variant priorities must be distinct integers 1..100")
+        expected_asset = f"{plugin_id}-{variant_id}-{version}{RELEASE_ASSET_SUFFIX}"
+        if spec.get("asset") != expected_asset:
+            raise CatalogError(f"variant asset must be named {expected_asset}")
+        normalized = {"id": variant_id, "priority": priority, "asset": expected_asset}
+        if "min_psram_mb" in spec:
+            mb = spec["min_psram_mb"]
+            if type(mb) is not int or not 1 <= mb <= 64:
+                raise CatalogError("variant min_psram_mb must be an integer 1..64")
+            normalized["min_psram_mb"] = mb
+        if "devices" in spec:
+            normalized["devices"] = variant_tokens(spec["devices"], DEVICE_ID_RE, "devices")
+        if "requires" in spec:
+            normalized["requires"] = variant_tokens(spec["requires"], CAPABILITY_RE, "requires")
+        if not any(key in normalized for key in ("min_psram_mb", "devices", "requires")):
+            raise CatalogError("variant must declare at least one selection requirement")
+        ids.add(variant_id)
+        priorities.add(priority)
+        result.append(normalized)
+    return sorted(result, key=lambda spec: spec["priority"], reverse=True)
+
+
+def tagged_variant_payload(
+    client: GitHubClient, base: str, files: list[str],
+) -> dict[str, bytes]:
+    payloads: dict[str, bytes] = {}
+    total = 0
+    for path in files:
+        data = client.fetch_bytes_url(base + urllib.parse.quote(path, safe="/"), max_bytes=MAX_PLUGIN_FILE_BYTES)
+        if len(data) > MAX_PLUGIN_FILE_BYTES:
+            raise CatalogError(f"variant file {path!r} is too large")
+        total += len(data)
+        if total > MAX_PLUGIN_TOTAL_BYTES:
+            raise CatalogError("variant payload is too large")
+        payloads[path] = data
+    return payloads
+
+
+def validate_variant_manifest(
+    universal: dict[str, Any], alt: dict[str, Any], files: list[str],
+) -> None:
+    variant_files(alt, files)
+    common = ("name", "version", "title", "description", "author")
+    if any(alt.get(key) != universal.get(key) for key in common):
+        raise CatalogError("variant identity/version/metadata must match the universal manifest")
+    if "variants" in alt:
+        raise CatalogError("only the universal manifest may declare variants")
+    if normalize_compatibility(alt.get("compatibility")) != normalize_compatibility(universal.get("compatibility")):
+        raise CatalogError("variant compatibility must match universal; use variant requirements for additional restrictions")
+    if set(files) != set(universal["files"]):
+        raise CatalogError("variant must use the same installed file paths as the universal package")
+
+
+def read_package_variant_asset(
+    client: GitHubClient, release: dict[str, Any], entry: dict[str, Any], asset_name: str,
+) -> tuple[bytes, dict[str, Any], list[str], dict[str, bytes]]:
+    assets = release.get("assets", [])
+    if not isinstance(assets, list):
+        raise CatalogError("invalid release assets")
+    matches = [a for a in assets if isinstance(a, dict) and a.get("name") == asset_name]
+    if len(matches) != 1:
+        raise CatalogError(f"expected exactly one release asset {asset_name!r}")
+    repository, tag = entry["repository"], entry["release"]
+    # Never accept publisher-provided network URLs from the manifest.
+    expected_url = (
+        f"https://github.com/{repository}/releases/download/"
+        f"{urllib.parse.quote(tag, safe='')}/{urllib.parse.quote(asset_name, safe='')}"
+    )
+    if matches[0].get("browser_download_url") != expected_url:
+        raise CatalogError(f"unexpected download URL for variant {asset_name!r}")
+    archive_bytes = client.fetch_bytes_url(expected_url)
+    if len(archive_bytes) > MAX_RELEASE_ASSET_BYTES:
+        raise CatalogError("variant archive is too large")
+    root = f"{entry['name']}{PLUGIN_DIRECTORY_SUFFIX}/"
+    try:
+        manifest, files, payloads = inspect_release_asset(
+            archive_bytes, repository, asset_name, strict_root=root,
+        )
+        embedded = json.loads(payloads["manifest.json"])
+    except CatalogError:
+        raise
+    except (zipfile.BadZipFile, NotImplementedError, OSError, ValueError, RuntimeError, EOFError, zlib.error) as exc:
+        raise CatalogError(f"invalid variant archive {asset_name!r}") from exc
+    if not isinstance(embedded, dict) or embedded != manifest:
+        raise CatalogError("variant manifest must explicitly declare its identity")
+    variant_files(manifest, files)
+    validate_variant_device(payloads, entry["version"])
+    return archive_bytes, manifest, files, payloads
+
+
+def validate_variant_device(payloads: dict[str, bytes], version: str) -> None:
+    if "device.json" in payloads:
+        try:
+            device = json.loads(payloads["device.json"])
+        except (ValueError, UnicodeError, RecursionError) as exc:
+            raise CatalogError("variant device.json must be valid JSON") from exc
+        if not isinstance(device, dict) or ("version" in device and device["version"] != version):
+            raise CatalogError("variant device.json version must match the release")
+
+
+def build_package_variants(
+    client: GitHubClient, release: dict[str, Any], manifest: dict[str, Any],
+    entry: dict[str, Any], fallback: dict[str, bytes],
+) -> list[dict[str, Any]]:
+    """Validate every declared release ZIP against its exact tagged payload.
+
+    The ordinary base/files always remain the universal package, and the
+    selected variant can use existing per-file installation machinery.
+    """
+    plugin_id, version, repository, tag = (entry[k] for k in ("name", "version", "repository", "release"))
+    specs = parse_variant_specs(manifest, plugin_id, version)
+    universal_asset = f"{plugin_id}-universal-{version}{RELEASE_ASSET_SUFFIX}"
+    _, universal, _, payloads = read_package_variant_asset(client, release, entry, universal_asset)
+    if universal != manifest or payloads != fallback:
+        raise CatalogError("universal ZIP differs from the tagged fallback payload")
+    results = []
+    for spec in specs:
+        archive_bytes, alt, files, payloads = read_package_variant_asset(client, release, entry, spec["asset"])
+        validate_variant_manifest(manifest, alt, files)
+        root = f"{plugin_id}{PLUGIN_DIRECTORY_SUFFIX}/"
+        base = (f"https://raw.githubusercontent.com/{repository}/{urllib.parse.quote(tag, safe='')}/"
+                f"variants/{spec['id']}/{root}")
+        if tagged_variant_payload(client, base, files) != payloads:
+            raise CatalogError(f"variant {spec['id']!r} ZIP differs from its tagged payload")
+        results.append({
+            **spec, "base": base, "files": files,
+            "sha256": hashlib.sha256(archive_bytes).hexdigest(), "bytes": len(archive_bytes),
+        })
+    return results
 
 
 def build_entry(
@@ -1202,6 +1410,28 @@ def build_entry(
             else DETAILS_FILE
         )
         entry["_details_markdown"] = client.text_file(full_name, tag, details_path)
+    if "variants" in manifest:
+        if expected_plugin_id is None:
+            raise CatalogError("package variants require the normal direct-child plugin layout")
+        if manifest["version"] != version:
+            raise CatalogError("variant packages require a plain MAJOR.MINOR.PATCH manifest version")
+        variant_files(manifest, files)
+        fallback = tagged_variant_payload(client, entry["base"], files)
+        try:
+            published_manifest = json.loads(fallback["manifest.json"])
+        except (ValueError, UnicodeError) as exc:
+            raise CatalogError("invalid universal variant manifest") from exc
+        if published_manifest != manifest:
+            raise CatalogError("universal manifest differs from tagged payload")
+        validate_variant_device(fallback, version)
+        try:
+            entry["variants"] = build_package_variants(client, release, manifest, entry, fallback)
+        except GitHubRateLimitError:
+            raise
+        except CatalogError as exc:
+            # A broken optional build must never replace or remove a verified
+            # universal fallback. Publish no partial variant set.
+            print(f"skip variants for {full_name}: {exc}; retaining universal package", file=sys.stderr)
     return entry
 
 
@@ -1353,6 +1583,18 @@ def write_community_catalogs(
             changes[f"removed-{stale.name}"] = True
 
     lists = list_index_entries(repository, ref, community_path.name, partitions)
+    # The experiment is deliberately separate from normal plugin discovery.
+    if (repository.casefold() == "jadehawk/thecantinastore.crosspoint-plugin"
+            and (index_path.parent / "reading-statistics-test-catalog.json").is_file()):
+        lists.append({
+            "title": "Reading Statistics Test",
+            "url": f"https://raw.githubusercontent.com/{repository}/{ref}/reading-statistics-test-catalog.json",
+            "notice": {
+                "title": "Experimental packages",
+                "message": "Test build only. Reinstall Reading Statistics without removing its data.",
+                "confirm": "Continue", "cancel": "Go Back",
+            },
+        })
     changes["list-index"] = write_list_index(index_path, lists)
     return changes
 
@@ -1374,7 +1616,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--catalog-repository",
-        default=os.environ.get("GITHUB_REPOSITORY", "crosspoint-reader/crosspoint-plugin-hub"),
+        default=os.environ.get("GITHUB_REPOSITORY", "jadehawk/TheCantinaStore.crosspoint-plugin"),
         help="owner/repository used for generated release-asset mirror URLs",
     )
     parser.add_argument("--max-repositories", type=int, default=None, help="optional accepted-plugin limit for testing")

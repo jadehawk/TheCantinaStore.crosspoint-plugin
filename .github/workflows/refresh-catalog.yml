@@ -9,6 +9,8 @@ on:
       - main
     paths:
       - "tools/build_catalog.py"
+      - "tools/package_plugin_variants.py"
+      - "reading-statistics-test-catalog.json"
       - "tools/catalog_partitions.py"
       - "tools/build_extension_catalog.py"
       - "tests/**"
@@ -49,7 +51,7 @@ jobs:
         run: python -m unittest discover -s tests -v
 
       - name: Run browser plugin tests
-        run: node --test tests/test_plugin_js.mjs
+        run: node --test tests/test_plugin_js.mjs tests/test_plugin_install.mjs
 
       - name: Build catalog
         env:

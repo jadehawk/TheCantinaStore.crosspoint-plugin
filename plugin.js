@@ -133,6 +133,100 @@ CrossPoint.registerPlugin(async (container, api) => {
     }
   }
 
+  async function firmwareStatus() {
+    try {
+      const response = await fetch('/api/status');
+      if (!response.ok) return null;
+      const info = await response.json();
+      return info && typeof info === 'object' && !Array.isArray(info) ? info : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // Mandatory compatibility is independent of hardware recommendations.
+  // Older firmware without status metadata cannot satisfy declared requirements.
+  function compatibleWithFirmware(plugin, firmware) {
+    const compatibility = plugin && plugin.compatibility;
+    if (!compatibility || typeof compatibility !== 'object') return true;
+
+    const family = compatibility.firmware_family;
+    if (family != null && family !== '') {
+      if (typeof family !== 'string' || typeof firmware?.firmwareFamily !== 'string' ||
+          !family.split(',').map(token => token.trim()).includes(firmware.firmwareFamily)) return false;
+    }
+
+    const apiMin = compatibility.plugin_api_min;
+    if (apiMin != null && apiMin !== '') {
+      const parsed = typeof apiMin === 'string' && /^\d+$/.test(apiMin.trim())
+        ? Number(apiMin.trim()) : apiMin;
+      if (!Number.isSafeInteger(parsed) || parsed < 0 ||
+          !Number.isSafeInteger(firmware?.pluginApi) || firmware.pluginApi < parsed) return false;
+    }
+
+    const required = compatibility.requires;
+    if (required != null && required !== '') {
+      if (typeof required !== 'string' || typeof firmware?.pluginCapabilities !== 'string') return false;
+      const advertised = new Set(firmware.pluginCapabilities.split(',').map(token => token.trim()));
+      if (required.split(',').some(token => !token.trim() || !advertised.has(token.trim()))) return false;
+    }
+    return true;
+  }
+
+  // Variant requirements are mandatory and independent of browse recommendations.
+  // Only the exact tagged sibling of the universal payload is accepted.
+  function selectPackage(plugin, firmware) {
+    const variants = plugin.variants;
+    if (!Array.isArray(variants) || !variants.length || variants.length > 4) return plugin;
+    if (!compatibleWithFirmware(plugin, firmware)) return plugin;
+    const idPattern = /^[a-z][a-z0-9-]{0,31}$/;
+    const validTokens = (value, pattern) => Array.isArray(value) && value.length > 0 &&
+      value.length <= 20 && value.every(v => typeof v === 'string' && pattern.test(v)) &&
+      new Set(value).size === value.length;
+    const files = plugin.files;
+    if (!Array.isArray(files) || !files.length || files.length > 64 ||
+        !files.every(f => typeof f === 'string') || new Set(files).size !== files.length ||
+        typeof plugin.name !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(plugin.name) ||
+        typeof plugin.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(plugin.version) ||
+        typeof plugin.repository !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(plugin.repository) ||
+        typeof plugin.release !== 'string' ||
+        ![plugin.version, 'v' + plugin.version, 'V' + plugin.version].includes(plugin.release)) return plugin;
+    if (plugin.repository.split('/').some(part => part === '.' || part === '..')) return plugin;
+    const prefix = 'https://raw.githubusercontent.com/' + plugin.repository + '/' + plugin.release + '/';
+    const root = plugin.name + '.crosspoint-plugin/';
+    if (plugin.base !== prefix + root) return plugin;
+    const ids = new Set(), priorities = new Set();
+    let chosen = null;
+    const caps = typeof firmware?.pluginCapabilities === 'string'
+      ? new Set(firmware.pluginCapabilities.split(',').map(v => v.trim())) : new Set();
+    for (const v of variants) {
+      if (!v || typeof v !== 'object' || Array.isArray(v) ||
+          Object.keys(v).some(k => !['id','asset','priority','min_psram_mb','devices','requires','base','files','bytes','sha256'].includes(k)) ||
+          typeof v.id !== 'string' || !idPattern.test(v.id) || v.id === 'universal' || ids.has(v.id) ||
+          !Number.isInteger(v.priority) || v.priority < 1 || v.priority > 100 || priorities.has(v.priority) ||
+          v.asset !== plugin.name + '-' + v.id + '-' + plugin.version + '.crosspoint-plugin.zip' ||
+          v.base !== prefix + 'variants/' + v.id + '/' + root ||
+          !Number.isInteger(v.bytes) || v.bytes < 1 || v.bytes > 16 * 1024 * 1024 ||
+          typeof v.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(v.sha256) ||
+          !Array.isArray(v.files) || v.files.length !== files.length ||
+          new Set(v.files).size !== files.length || !v.files.every(f => files.includes(f))) return plugin;
+      const memory = Object.prototype.hasOwnProperty.call(v, 'min_psram_mb');
+      const models = Object.prototype.hasOwnProperty.call(v, 'devices');
+      const requires = Object.prototype.hasOwnProperty.call(v, 'requires');
+      if ((!memory && !models && !requires) ||
+          (memory && (!Number.isInteger(v.min_psram_mb) || v.min_psram_mb < 1 || v.min_psram_mb > 64)) ||
+          (models && !validTokens(v.devices, /^[a-z][a-z0-9_-]{0,31}$/)) ||
+          (requires && !validTokens(v.requires, /^[a-z][a-z0-9._-]{0,63}$/))) return plugin;
+      ids.add(v.id); priorities.add(v.priority);
+      if (memory && (!Number.isSafeInteger(firmware?.psramBytes) ||
+          firmware.psramBytes < v.min_psram_mb * 1024 * 1024)) continue;
+      if (models && !v.devices.includes(firmware?.deviceModel)) continue;
+      if (requires && !v.requires.every(cap => caps.has(cap))) continue;
+      if (!chosen || v.priority > chosen.priority) chosen = v;
+    }
+    return chosen ? {...plugin, base: chosen.base, files: chosen.files} : plugin;
+  }
+
   // Discovery advisory: if firmware does not advertise hardware details,
   // preserve legacy behavior. Never consult this during installation.
   async function hardwareStatus() {
@@ -343,7 +437,9 @@ CrossPoint.registerPlugin(async (container, api) => {
       .filter((entry) => entry && entry.title && entry.url)
       .map((entry) => ({
         title: String(entry.title),
-        description: String(entry.title).startsWith('Community Plugins')
+        description: String(entry.title) === 'Reading Statistics Test'
+          ? 'Experimental hardware-aware packages. For device testing only.'
+          : String(entry.title).startsWith('Community Plugins')
           ? 'Third-party plugins from CrossPoint community developers.'
           : 'Curated and recognized for the CrossPoint ecosystem.',
         url: String(entry.url)
@@ -389,13 +485,68 @@ CrossPoint.registerPlugin(async (container, api) => {
   async function installPlugin(plugin, onProgress, installedDir = null) {
     validatePlugin(plugin);
     const dir = installedDir || PLUGINS_DIR + '/' + plugin.name;
-    await mkdir(dir);
-
     const base = String(plugin.base).replace(/\/*$/, '/');
-    const files = plugin.files;
+    // Validate every catalog path before touching the SD card. Runtime
+    // credentials are private reader state, never part of a distributable
+    // plugin package.
+    const files = plugin.files.map(safeRelativePath);
+    // SdFat resolves paths without regard to case and may ignore leading
+    // spaces and trailing dots/spaces in *each* path component. Validate
+    // against those resolved names, not the manifest's literal spelling.
+    function fatKey(rel) {
+      const parts = rel.split('/').map((part) =>
+        part.replace(/^ +/, '').replace(/[. ]+$/, '').toLowerCase()
+      );
+      if (parts.some((part) => !part || part === '.' || part === '..')) {
+        throw new Error('unsafe FAT plugin file path: ' + rel);
+      }
+      return parts.join('/');
+    }
+    const normalized = files.map(fatKey);
+    // FAT short 8.3 names may refer to long filenames already on the card
+    // (CONFIG~1.JSO, TOKEN~1.JSO, CONFI~10.JSO, etc.). Reject rather than
+    // assuming that /api/fetch will create a new independent file.
+    function protectedFatShortAlias(rel) {
+      const parts = rel.split('/');
+      const leaf = parts.pop();
+      const match = /^([a-z]{1,6})~([0-9]+)\.jso$/.exec(leaf);
+      if (!match || match[1].length + match[2].length + 1 > 8) return false;
+      return 'token'.startsWith(match[1]) ||
+        (parts.length === 0 && 'config'.startsWith(match[1]));
+    }
+    if (normalized.some(protectedFatShortAlias)) {
+      throw new Error('plugin packages must not overwrite protected FAT short names');
+    }
+    if (normalized.some((rel) => rel.split('/').pop() === 'token.json')) {
+      throw new Error('plugin packages must not overwrite token.json');
+    }
+    if (new Set(normalized).size !== files.length) {
+      throw new Error('duplicate plugin path (FAT-normalized filesystem)');
+    }
+    // Plugin Hub reinstalls and updates in-place. Preserve locally modified
+    // config.json even when it appears in manifest.files; first installs
+    // (HTTP 404) still receive the packaged defaults. A failed lookup must
+    // not be mistaken for a missing file, or user settings could be lost.
+    const preserve = new Set();
+    if (normalized.includes('config.json')) {
+      const path = dir + '/config.json';
+      let response;
+      try {
+        response = await fetch('/download?path=' + encodeURIComponent(path));
+      } catch (error) {
+        throw new Error('cannot check existing config.json: ' + error.message);
+      }
+      if (response.ok) preserve.add('config.json');
+      else if (response.status !== 404) {
+        throw new Error('cannot check existing config.json (HTTP ' + response.status + ')');
+      }
+    }
+
+    await mkdir(dir);
     for (let i = 0; i < files.length; i++) {
       if (onProgress) onProgress(i, files.length);
-      const rel = safeRelativePath(files[i]);
+      const rel = files[i];
+      if (preserve.has(normalized[i])) continue;
 
       const segments = rel.split('/');
       segments.pop();
@@ -630,12 +781,19 @@ CrossPoint.registerPlugin(async (container, api) => {
       status(verb + ' ' + (plugin.title || plugin.name) + '…');
 
       try {
-        await installPlugin(plugin, (done, total) => {
+        let selected = plugin;
+        if (Object.prototype.hasOwnProperty.call(plugin, 'variants')) {
+          const currentFirmware = await firmwareStatus();
+          if (!compatibleWithFirmware(plugin, currentFirmware)) throw new Error('incompatible with this firmware');
+          selected = selectPackage(plugin, currentFirmware);
+        }
+        await installPlugin(selected, (done, total) => {
           install.textContent = verb + '… ' + done + '/' + total;
         }, installedState ? installedState.dir : null);
         status(
           (updateAvailable ? 'Updated ' : 'Installed ') +
           (plugin.title || plugin.name) +
+          (plugin.variants ? ' (' + (selected === plugin ? 'universal' : plugin.variants.find(v => v.base === selected.base).id) + ' package)' : '') +
           '. Reconnect or reopen Settings to use it.'
         );
         await refresh();
